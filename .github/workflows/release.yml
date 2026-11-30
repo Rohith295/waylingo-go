@@ -73,6 +73,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools
       - run: go/build.sh lib ${{ matrix.target }} "$RUNNER_TEMP/module"
       - uses: actions/upload-artifact@v4
         with:
