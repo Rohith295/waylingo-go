@@ -1,0 +1,139 @@
+# Builds the Go module from a Waylingo release and, when asked, tags it here.
+#
+# Run it from the Actions tab after a Waylingo release, with the same version. It
+# checks out Rohith295/waylingo at that version (or at "ref", for a release made
+# before the Go module existed), builds the static library for each platform and
+# the Go bindings with that checkout's go/build.sh, and tests them. With "publish"
+# off (the default) it is a dry run. With "publish" on, it commits the module on
+# top of main and pushes only the tag v<version>: Go resolves versions by tag, and
+# main keeps only this workflow and the README.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Waylingo version, for example 0.1.2"
+        required: true
+      ref:
+        description: "Waylingo commit or branch to build (default: tag v<version>)"
+        required: false
+      publish:
+        description: "Publish (off = dry run: build and test only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+  SOURCE_REF: ${{ inputs.ref || format('v{0}', inputs.version) }}
+
+jobs:
+  bindings:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Rohith295/waylingo
+          ref: ${{ env.SOURCE_REF }}
+      - name: The version matches Cargo.toml
+        env:
+          WANT: ${{ inputs.version }}
+        run: |
+          have=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "$have" = "$WANT" || { echo "Cargo.toml has $have, asked for $WANT"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - run: go/build.sh bindings "$RUNNER_TEMP/module"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bindings
+          path: ${{ runner.temp }}/module
+
+  lib:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Rohith295/waylingo
+          ref: ${{ env.SOURCE_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: go/build.sh lib ${{ matrix.target }} "$RUNNER_TEMP/module"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib-${{ matrix.target }}
+          path: ${{ runner.temp }}/module
+
+  test:
+    needs: [bindings, lib]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, goarch: amd64, run: true }
+          - { os: ubuntu-22.04-arm, goarch: arm64, run: true }
+          - { os: macos-latest, goarch: arm64, run: true }
+          # No Intel macOS runner: build the test binary, do not run it.
+          - { os: macos-latest, goarch: amd64, run: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: module
+          merge-multiple: true
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Vet and test
+        working-directory: module
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "1"
+        run: |
+          go vet ./...
+          if ${{ matrix.run }}; then go test -count=1 ./...; else go test -c -o /dev/null .; fi
+
+  publish:
+    if: inputs.publish
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: "${{ runner.temp }}/module"
+          merge-multiple: true
+      - name: Commit the module and push the tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          git rm -rq --ignore-unmatch -- . ':!.github'
+          cp -R "$RUNNER_TEMP/module/." .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "Waylingo v$VERSION"
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+      - name: Ask the Go proxy to fetch it
+        env:
+          VERSION: ${{ inputs.version }}
+        run: curl -fsS "https://proxy.golang.org/github.com/!rohith295/waylingo-go/@v/v$VERSION.info"
